@@ -1,3 +1,5 @@
+[fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
+
 ## 🔒 Security
 
 - **Go 1.27.4** - Security release with fixes to `net/http` (a possible HTTP server crash, CVE-2026-97054), cgo, the go command, the compiler and the linker. Bifrost now builds with Go 1.27.4, and the Docker images (`Dockerfile`, `Dockerfile.local`, `Dockerfile.redhat`) move to `golang:1.27.4-alpine3.24`. Custom Go plugins must be rebuilt with Go 1.27.4 to load.
@@ -47,6 +49,7 @@
 
 ## 🐞 Fixed
 
+- **Anthropic Passthrough Header Forwarding** - Claude Code API-key requests on `/v1/messages` now merge whitelisted Anthropic passthrough headers (`anthropic-beta`, `anthropic-version`, `anthropic-dangerous-direct-browser-access`) into existing `BifrostContextKeyExtraHeaders` instead of overwriting them, preserving headers forwarded via `header_filter_config.allowlist` (such as `User-Agent`) or `x-bf-eh-*`
 - **A2A Push Relay Startup** - The HTTP server initializes tracing before the relay's first cleanup, fixing a startup data race for programs that embed Bifrost
 - **Custom Provider Prefixes on Create** - A provider created through the API resolves by its `name/model` prefix as soon as its configuration is stored, so requests sent during the post-create reload and model discovery are no longer load balanced to another provider. A create that is rolled back also stops any workers such a request started
 - **Mid-Conversation System Reminders** - Claude Code's trailing system reminder now keeps one form (native or `<system-reminder>`) across turns, decided from the messages actually sent. On Bedrock InvokeModel the changing form had invalidated the prompt cache every turn, cutting cached input and raising cost. The `<system-reminder>` envelope also drops its trailing newline, and the cache breakpoint stays on the marked block. Native placement is now controlled by the `supports_native_mid_conversation_system` datasheet field
@@ -89,6 +92,7 @@
   </Note>
 - **Large File Uploads** - Multipart uploads are streamed to temp files and on to the provider instead of being held in memory, on the Files API (OpenAI, Azure), passthrough routes and transport plugins. Body size limits and their 413 still apply
 - **Virtual Key Budgets** - Updating the budget of a config.json virtual key no longer fails with `invalid reset duration format` (thanks [@High-PO](https://github.com/High-PO)!). Moving a quarterly budget to another window, or updating a team's or customer's rate-limit maximum alone, no longer fails with a 500, and a budget window added with Reset Usage starts at zero
+- **Virtual Key Active Defaults** - Editing a config.json key with `is_active` omitted preserves its stored state. The dashboard shows keys with a missing or null `is_active` as active (thanks [@Constantine3](https://github.com/Constantine3)!)
 - **Team and Customer Saves** - Saving a customer or team no longer rewrites its teams, virtual keys or customer, and a team's virtual keys are charged to its new customer right after the change
 - **Duplicate Provider Configs** - A virtual key naming the same provider twice is refused with a 400
 - **MCP OAuth Consent** - The consent page no longer gets stuck when an expired SSO session is refreshed mid-flow, and abandoned client registrations are kept long enough for clients to retry
@@ -111,6 +115,7 @@
 
 ## 🗄️ Database Migrations
 
+- `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.
 <Warning>
 This release adds columns to the `logs` table (`logs_add_model_routing_columns`) and the `agent_logs` table (`agent_logs_add_caller_correlation_id_column`). Bifrost handles concurrent access on the application side, but on large log tables the change still takes locks and adds load. Deploy during a low-traffic window.
 </Warning>

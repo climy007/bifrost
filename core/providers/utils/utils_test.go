@@ -280,6 +280,46 @@ func TestEnrichError_DoesNotSetLatencyWithoutExplicitValue(t *testing.T) {
 
 // TestEnrichError_RespectsFlags verifies that EnrichError respects
 // sendBackRawRequest and sendBackRawResponse flags
+// TestEnrichError_ErrorsOnlyMode pins that errors_only attaches raw bodies to a failure
+// while the success-path capture checks stay off, except for a side the request asked for.
+func TestEnrichError_ErrorsOnlyMode(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, true)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, true)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, true)
+
+	if ShouldSendBackRawRequest(ctx, true) || ShouldSendBackRawResponse(ctx, true) {
+		t.Fatal("success-path capture is on, want off in errors_only mode")
+	}
+
+	// A header-requested side is captured on success only when overrides are allowed.
+	ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, true)
+	if ShouldSendBackRawResponse(ctx, false) {
+		t.Fatal("success-path capture follows a header that is not allowed")
+	}
+	ctx.SetValue(schemas.BifrostContextKeyAllowPerRequestRawOverride, true)
+	if !ShouldSendBackRawResponse(ctx, false) || ShouldSendBackRawRequest(ctx, false) {
+		t.Fatal("want only the header-requested response side captured on success")
+	}
+
+	bifrostErr := EnrichError(ctx, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "Error"}},
+		[]byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), false, false)
+	if got, _ := bifrostErr.ExtraFields.RawRequest.(json.RawMessage); string(got) != `{"model":"m"}` {
+		t.Errorf("RawRequest = %s, want the compacted request body", got)
+	}
+	if got, _ := bifrostErr.ExtraFields.RawResponse.(json.RawMessage); string(got) != `{"error":"boom"}` {
+		t.Errorf("RawResponse = %s, want the compacted error body", got)
+	}
+
+	// With both sides off, the same call strips them.
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, false)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, false)
+	bifrostErr = EnrichError(ctx, bifrostErr, []byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), false, false)
+	if bifrostErr.ExtraFields.RawRequest != nil || bifrostErr.ExtraFields.RawResponse != nil {
+		t.Errorf("raw fields kept with every signal off: %v / %v", bifrostErr.ExtraFields.RawRequest, bifrostErr.ExtraFields.RawResponse)
+	}
+}
+
 func TestEnrichError_RespectsFlags(t *testing.T) {
 	tests := []struct {
 		name                string
@@ -2459,6 +2499,44 @@ func TestProcessAndSendResponse_CompletesSpanWhenFinalSendFails(t *testing.T) {
 	}
 }
 
+// A read error (an idle timeout) on the final chunk ends the span as failed and runs
+// the post-hook finalizer before CloseStream, not as OK from CloseStream's safety net.
+func TestProcessAndSendError_CompletesSpanAsError(t *testing.T) {
+	for name, skip := range map[string]bool{"sent": false, "skipped by a plugin": true} {
+		t.Run(name, func(t *testing.T) {
+			tracer := &finalizerTestTracer{parked: true, chunks: 1}
+			ctx := newFinalizerTestContext(tracer)
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			hook := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				if skip {
+					err.StreamControl = &schemas.StreamControl{SkipStream: schemas.Ptr(true)}
+				}
+				return resp, err
+			}
+			calls := 0
+			finalizer := func(context.Context) { calls++ }
+			responseChan := make(chan *schemas.BifrostStreamChunk, 1)
+
+			ProcessAndSendError(ctx, hook, ErrStreamIdleTimeout, responseChan, nil, finalizer)
+
+			if tracer.GetDeferredSpanHandle("trace-1") != nil {
+				t.Fatal("deferred span must be completed by ProcessAndSendError, not left for CloseStream")
+			}
+			if tracer.endStatus != schemas.SpanStatusError {
+				t.Fatalf("read error should end the span as %q, got %q", schemas.SpanStatusError, tracer.endStatus)
+			}
+			if calls != 1 {
+				t.Fatalf("post-hook finalizer should run before the stream closes, ran %d times", calls)
+			}
+
+			CloseStream(ctx, responseChan)
+			if tracer.endStatus != schemas.SpanStatusError {
+				t.Errorf("CloseStream overwrote the span status with %q", tracer.endStatus)
+			}
+		})
+	}
+}
+
 // TestProviderSendsDoneMarker guards the stream termination switch: a provider
 // missing from the non-DONE case would make the stream loop in
 // core/providers/openai/openai.go wait indefinitely for a [DONE] marker it never sends.
@@ -3330,7 +3408,7 @@ func TestResolveToolNameLimit_RowBelowHashFloorKeepsDefault(t *testing.T) {
 func TestNamespaceToolAlias_TinyLimitNeverPanicsOrExceeds(t *testing.T) {
 	for _, max := range []int{1, 5, 8, 9, 10} {
 		limit := ToolNameLimit{MaxLength: max, unsafe: toolNameUnsafeStrict}
-		got := namespaceToolAlias("mcp__"+strings.Repeat("long_", 12), "read_repository_file_contents_v2", limit)
+		got := NamespaceToolAlias("mcp__"+strings.Repeat("long_", 12), "read_repository_file_contents_v2", limit)
 		if got == "" || len(got) > max {
 			t.Errorf("limit %d: alias %q (len %d) must be non-empty and within the limit", max, got, len(got))
 		}
@@ -3352,7 +3430,7 @@ func TestNamespaceToolAlias_HashedFormStartsWithLetter(t *testing.T) {
 		}
 		for _, max := range []int{64, 128, 12, 10, 9, 1} {
 			limit := ToolNameLimit{MaxLength: max, unsafe: toolNameUnsafeStrict}
-			got := namespaceToolAlias(namespace, function, limit)
+			got := NamespaceToolAlias(namespace, function, limit)
 			if len(namespace)+len(namespaceToolSeparator)+len(function) <= max {
 				continue
 			}
@@ -3427,6 +3505,21 @@ func TestHandleProviderAPIErrorRootMessage(t *testing.T) {
 		{
 			name:            "blank root message is ignored",
 			body:            `{"message":"   "}`,
+			expectedMessage: "",
+		},
+		{
+			name:            "FastAPI flat string detail",
+			body:            `{"detail":"Error: 400 - Bad Request - context length exceeded"}`,
+			expectedMessage: "Error: 400 - Bad Request - context length exceeded",
+		},
+		{
+			name:            "blank root message falls back to detail",
+			body:            `{"message":"   ","detail":"  downstream timeout  "}`,
+			expectedMessage: "downstream timeout",
+		},
+		{
+			name:            "non-string detail is ignored",
+			body:            `{"detail":[{"loc":["body"],"msg":"field required"}]}`,
 			expectedMessage: "",
 		},
 	}
@@ -4774,5 +4867,26 @@ func BenchmarkProcessAndSendResponseFinalChunk(b *testing.B) {
 		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 		ProcessAndSendResponse(ctx, runner, resp, ch, nil)
 		<-ch
+	}
+}
+
+// BenchmarkRootErrorMessage measures root-level "message" / "detail" extraction from
+// parsed error bodies along the provider error handling path.
+func BenchmarkRootErrorMessage(b *testing.B) {
+	cases := []struct {
+		name string
+		raw  interface{}
+	}{
+		{"Message", map[string]interface{}{"message": "rate limit exceeded"}},
+		{"Detail", map[string]interface{}{"detail": "Error: 400 - Bad Request - context length exceeded"}},
+		{"NestedError", map[string]interface{}{"error": map[string]interface{}{"message": "bad request"}}},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = rootErrorMessage(tc.raw)
+			}
+		})
 	}
 }
